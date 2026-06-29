@@ -1,0 +1,185 @@
+#!/usr/bin/env bash
+#
+# cc-profiles — switch between Claude Code config profiles via CLAUDE_CONFIG_DIR.
+# A "profile" is a directory used as CLAUDE_CONFIG_DIR (its own MCP servers,
+# settings, hooks, and history). See the README for the full explanation.
+#
+# Usage:
+#   cc-profiles ls                      list profiles (★ = active in this shell)
+#   cc-profiles new <name>              create an empty (greenfield) profile
+#   cc-profiles use <name> [-- args…]   launch `claude` with that profile
+#   cc-profiles shell <name>            open a subshell with the profile exported
+#   cc-profiles clone <src> <name>      copy a profile's .claude.json (src may be 'default')
+#   cc-profiles snapshot <name>         clone your current 'default' config into a profile
+#   cc-profiles path <name>             print the profile's directory
+#   cc-profiles rm <name>               delete a profile
+#   cc-profiles status                  show CLAUDE_CONFIG_DIR for this shell
+#
+# Anything after `use <name>` is forwarded to claude, e.g.
+#   cc-profiles use greenfield -- --help
+#   cc-profiles use greenfield mcp list
+set -euo pipefail
+
+CC_PROFILES_HOME="${CC_PROFILES_HOME:-$HOME/.cc-profiles}"
+CLAUDE_BIN="${CLAUDE_BIN:-claude}"
+PROG="$(basename "$0")"
+
+die()  { printf '%s: %s\n' "$PROG" "$*" >&2; exit 1; }
+note() { printf '%s\n' "$*" >&2; }
+
+# Valid profile names: word chars, dot, dash. No slashes / traversal.
+valid_name() {
+  case "$1" in
+    ""|*/*|*..*) return 1 ;;
+    default)     return 1 ;;  # reserved
+    *[!A-Za-z0-9._-]*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+require_name() {
+  [ -n "${1:-}" ] || die "missing profile name (try: $PROG ls)"
+  if [ "$1" = "default" ]; then return 0; fi
+  valid_name "$1" || die "invalid profile name: '$1' (use A-Z a-z 0-9 . _ - ; 'default' is reserved)"
+}
+
+profile_dir() {  # echoes "" for the reserved default profile
+  [ "$1" = "default" ] && { printf ''; return 0; }
+  printf '%s/%s' "$CC_PROFILES_HOME" "$1"
+}
+
+exists() {
+  [ "$1" = "default" ] && return 0
+  [ -d "$(profile_dir "$1")" ]
+}
+
+# --- subcommands ----------------------------------------------------------
+
+cmd_ls() {
+  printf 'profiles in %s:\n' "$CC_PROFILES_HOME"
+  local active="${CLAUDE_CONFIG_DIR:-}"
+  # default row
+  if [ -z "$active" ]; then printf '  ★ default   (your normal ~/.claude config)\n'
+  else printf '    default   (your normal ~/.claude config)\n'; fi
+  if [ -d "$CC_PROFILES_HOME" ]; then
+    local d name mark mcp
+    for d in "$CC_PROFILES_HOME"/*/; do
+      [ -d "$d" ] || continue
+      name="$(basename "$d")"
+      [ "$active" = "${d%/}" ] && mark='★' || mark=' '
+      if [ -s "$d/.claude.json" ]; then mcp='configured'; else mcp='empty'; fi
+      printf '  %s %-10s (%s)\n' "$mark" "$name" "$mcp"
+    done
+  fi
+}
+
+cmd_new() {
+  require_name "${1:-}"
+  [ "$1" = "default" ] && die "'default' is reserved — it's your normal config"
+  local dir; dir="$(profile_dir "$1")"
+  [ -e "$dir" ] && die "profile '$1' already exists ($dir)"
+  mkdir -p "$dir"
+  note "created empty profile '$1' → $dir"
+  note "launch it with:  $PROG use $1"
+}
+
+cmd_use() {
+  require_name "${1:-}"
+  exists "$1" || die "no such profile: '$1' (create it: $PROG new $1)"
+  local name="$1"; shift
+  # allow an optional `--` separator before claude args
+  [ "${1:-}" = "--" ] && shift
+  if [ "$name" = "default" ]; then
+    exec "$CLAUDE_BIN" "$@"
+  else
+    exec env CLAUDE_CONFIG_DIR="$(profile_dir "$name")" "$CLAUDE_BIN" "$@"
+  fi
+}
+
+cmd_shell() {
+  require_name "${1:-}"
+  exists "$1" || die "no such profile: '$1' (create it: $PROG new $1)"
+  if [ "$1" = "default" ]; then
+    note "opening a subshell with CLAUDE_CONFIG_DIR unset (default config). exit to return."
+    exec env -u CLAUDE_CONFIG_DIR CC_PROFILE="default" "${SHELL:-/bin/sh}"
+  fi
+  local dir; dir="$(profile_dir "$1")"
+  note "opening a subshell with CLAUDE_CONFIG_DIR=$dir. exit to return."
+  exec env CLAUDE_CONFIG_DIR="$dir" CC_PROFILE="$1" "${SHELL:-/bin/sh}"
+}
+
+# Copy just .claude.json (MCP servers + per-project settings) — not the .claude/
+# dir (plugins, history) or Keychain auth. Predictable + fast; for a fully blank
+# profile use `new`.
+_copy_config() {  # <src-claude.json> <dst-dir>
+  local src="$1" dst="$2"
+  mkdir -p "$dst"
+  if [ -f "$src" ]; then
+    cp "$src" "$dst/.claude.json"
+    note "copied $src → $dst/.claude.json"
+  else
+    note "warning: $src not found — created an empty profile instead"
+  fi
+}
+
+cmd_clone() {
+  local src="${1:-}" dst="${2:-}"
+  [ -n "$src" ] && [ -n "$dst" ] || die "usage: $PROG clone <src> <name>"
+  require_name "$src"; require_name "$dst"
+  [ "$dst" = "default" ] && die "can't clone onto 'default' (it's your live config)"
+  exists "$src" || die "no such source profile: '$src'"
+  local dstdir; dstdir="$(profile_dir "$dst")"
+  [ -e "$dstdir" ] && die "profile '$dst' already exists ($dstdir)"
+  local srcjson
+  if [ "$src" = "default" ]; then srcjson="$HOME/.claude.json"; else srcjson="$(profile_dir "$src")/.claude.json"; fi
+  _copy_config "$srcjson" "$dstdir"
+  note "cloned '$src' → '$dst'"
+}
+
+cmd_snapshot() { cmd_clone default "${1:-}"; }
+
+cmd_path() {
+  require_name "${1:-}"
+  exists "$1" || die "no such profile: '$1'"
+  [ "$1" = "default" ] && { printf '(default — CLAUDE_CONFIG_DIR unset)\n'; return; }
+  profile_dir "$1"; printf '\n'
+}
+
+cmd_rm() {
+  require_name "${1:-}"
+  [ "$1" = "default" ] && die "refusing to delete 'default' (your real config)"
+  local dir; dir="$(profile_dir "$1")"
+  [ -d "$dir" ] || die "no such profile: '$1'"
+  printf "delete profile '%s' (%s)? [y/N] " "$1" "$dir" >&2
+  read -r ans
+  case "$ans" in [yY]*) rm -rf "$dir"; note "deleted '$1'";; *) note "kept '$1'";; esac
+}
+
+cmd_status() {
+  if [ -n "${CLAUDE_CONFIG_DIR:-}" ]; then
+    printf 'CLAUDE_CONFIG_DIR=%s\n' "$CLAUDE_CONFIG_DIR"
+  else
+    printf 'CLAUDE_CONFIG_DIR unset → using default config (~/.claude.json)\n'
+  fi
+}
+
+usage() { sed -n '2,20p' "$0" | sed 's/^#\{0,1\} \{0,1\}//'; }
+
+main() {
+  local cmd="${1:-ls}"; shift || true
+  case "$cmd" in
+    ls|list)     cmd_ls "$@" ;;
+    new|create)  cmd_new "$@" ;;
+    use|run)     cmd_use "$@" ;;
+    shell)       cmd_shell "$@" ;;
+    clone)       cmd_clone "$@" ;;
+    snapshot)    cmd_snapshot "$@" ;;
+    path)        cmd_path "$@" ;;
+    rm|remove|delete) cmd_rm "$@" ;;
+    status|current)   cmd_status "$@" ;;
+    -h|--help|help)   usage ;;
+    *) die "unknown command '$cmd' (try: $PROG help)" ;;
+  esac
+}
+
+main "$@"
